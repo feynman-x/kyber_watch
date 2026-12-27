@@ -4,8 +4,10 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { fetch as undiciFetch, type Dispatcher } from 'undici';
 import { createDnsDispatcher } from '../network/dns-dispatcher';
-import type { Pool, PoolsApiResponse } from './pools.types';
+import type { Pool, PoolsApiResponse, PoolToken } from './pools.types';
 import { log } from 'node:console';
+
+const tokenAddressPattern = /^0x[0-9a-f]{40}$/i;
 
 interface MonitorConfig {
   apiBaseUrl: string;
@@ -94,16 +96,26 @@ export class PoolsMonitorService implements OnModuleInit {
         return;
       }
 
-      await this.notifyTelegram(deduped);
-      this.logger.log(`notified pools: ${deduped.length}`);
-      const now = Date.now();
-      for (const pool of deduped) {
+      if (!this.config.telegramBotToken || !this.config.telegramChatId) {
+        this.logger.warn('TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID is not set. Skipping notify.');
+        return;
+      }
+
+      for (const [index, pool] of deduped.entries()) {
+        if (index > 0) await this.delay(1100);
+        try {
+          await this.notifyTelegram(pool);
+        } catch (error) {
+          this.logger.error(`notify failed for ${pool.address}`, this.formatError(error));
+          continue;
+        }
         this.notifyState.set(pool.address.toLowerCase(), {
-          notifiedAt: now,
+          notifiedAt: Date.now(),
           volume: pool.volume,
         });
+        await this.persistNotifiedState();
+        this.logger.log(`notified pool: ${pool.address}`);
       }
-      await this.persistNotifiedState();
     } catch (error) {
       this.logger.error('run failed', this.formatError(error));
     } finally {
@@ -239,30 +251,15 @@ export class PoolsMonitorService implements OnModuleInit {
       : path.resolve(process.cwd(), this.config.notifyStorePath);
   }
 
-  private async notifyTelegram(pools: Pool[]): Promise<void> {
-    if (!this.config.telegramBotToken || !this.config.telegramChatId) {
-      this.logger.warn('TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID is not set. Skipping notify.');
-      return;
-    }
-
-    const text = this.buildTelegramMessage(pools);
+  private async notifyTelegram(pool: Pool): Promise<void> {
     const url = `https://api.telegram.org/bot${this.config.telegramBotToken}/sendMessage`;
-    const payload: {
-      chat_id: string;
-      text: string;
-      parse_mode: 'HTML';
-      disable_web_page_preview: true;
-      message_thread_id?: number;
-    } = {
+    const payload = {
       chat_id: this.config.telegramChatId,
-      text,
+      message_thread_id: this.config.telegramMessageThreadId,
       parse_mode: 'HTML',
       disable_web_page_preview: true,
+      ...this.buildTelegramMessage(pool),
     };
-
-    if (this.config.telegramMessageThreadId !== undefined) {
-      payload.message_thread_id = this.config.telegramMessageThreadId;
-    }
 
     const response = await fetch(url, {
       method: 'POST',
@@ -276,31 +273,62 @@ export class PoolsMonitorService implements OnModuleInit {
     }
   }
 
-  private buildTelegramMessage(pools: Pool[]): string {
-    const header = `<b>Pools matched: ${pools.length}</b>`;
-    const poolLines = pools.map((pool) => this.formatPoolMessage(pool)).join('\n\n');
-    const footer = `Filters: apr&gt;=${this.config.minApr}, earnFee&gt;=${this.config.minEarnFee}, volume&gt;=${this.config.minVolume}`;
-    return [header, poolLines, footer].join('\n\n');
+  private buildTelegramMessage(pool: Pool) {
+    const pair = pool.tokens.map((token) => this.escapeHtml(token.symbol)).join(' / ');
+    const network = pool.chain.id === 56 ? 'bsc' : pool.chain.id === 8453 ? 'base' : null;
+    const chain = network === 'bsc' ? '🟡 BSC' : network === 'base' ? '🔵 Base' : pool.chain.name;
+    const exchange = pool.exchange.replace(/^uniswap-v(\d+)$/i, 'Uniswap V$1');
+    const link = this.buildPoolLink(pool);
+    const text = [
+      `🔥 <b>${pair} ｜ APR ${this.formatPercent(pool.apr)}</b>`,
+      `${this.escapeHtml(chain)} · ${this.escapeHtml(exchange)}`,
+      '',
+      `💰 24h 手续费　<b>$${this.formatKmb(pool.earnFee)}</b>`,
+      `📊 24h 交易量　<b>$${this.formatKmb(pool.volume)}</b>`,
+      `💧 TVL　　　 <b>$${this.formatKmb(pool.tvl)}</b>`,
+      '━━━━━━━━━━━━━━',
+      pool.tokens.map((token) => this.formatToken(token, network)).join('\n\n'),
+      '━━━━━━━━━━━━━━',
+      link ? `🔗 <a href="${link}">Uniswap 查看资金池</a>` : this.escapeHtml(pool.address),
+    ].join('\n');
+
+    const tokens = pool.tokens
+      .filter((token) => tokenAddressPattern.test(token.address))
+      .map((token) => ({
+        text: `📋 复制 ${token.symbol} 地址`,
+        copy_text: { text: token.address },
+      }));
+    const actions = [
+      { text: '📋 复制池子 ID', copy_text: { text: pool.address } },
+      ...(link ? [{ text: '🦄 打开 Uniswap', url: link }] : []),
+    ];
+    return {
+      text,
+      reply_markup: { inline_keyboard: tokens.length ? [tokens, actions] : [actions] },
+    };
   }
 
-  private formatPoolMessage(pool: Pool): string {
-    const pair = pool.tokens.map((token) => token.symbol).join('/');
-    const link = this.buildPoolLink(pool);
-    const linkText = link ? `<a href="${link}">link</a>` : 'link: N/A';
-    return [
-      `<b>${pair}</b>`,
-      `- chain: ${pool.chain.name}`,
-      `- exchange: ${pool.exchange}`,
-      `- apr: ${this.formatPercent(pool.apr)}`,
-      `- earnFee: ${this.formatKmb(pool.earnFee)}`,
-      `- volume: ${this.formatKmb(pool.volume)}`,
-      `- tvl: ${this.formatKmb(pool.tvl)}`,
-      `- address: <code>${pool.address}</code>`,
-      `- ${linkText}`,
-    ].join('\n');
+  private formatToken(token: PoolToken, network: string | null): string {
+    const symbol = `<b>${this.escapeHtml(token.symbol)}</b>`;
+    if (!tokenAddressPattern.test(token.address)) return symbol;
+
+    const address = token.address;
+    const label = `${symbol}　${address.slice(0, 8)}…${address.slice(-6)}`;
+    if (!network) return label;
+
+    // The Wallet app claims /token/* on web3.okx.com. The www route redirects in the browser.
+    const path = `token/${network}/${address.toLowerCase()}`;
+    const wallet = `https://web3.okx.com/${path}`;
+    const web = `https://www.okx.com/zh-hans/web3/${path}`;
+    return `${label}\n📱 <a href="${wallet}">OKX Wallet</a>　｜　🌐 <a href="${web}">OKX 网页</a>`;
+  }
+
+  private escapeHtml(value: string): string {
+    return value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
   }
 
   private buildPoolLink(pool: Pool): string | null {
+    if (!/^0x(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(pool.address)) return null;
     switch (pool.chain.id) {
       case 8453:
         return `https://app.uniswap.org/explore/pools/base/${pool.address}`;
